@@ -5,8 +5,12 @@ import { blockchainState } from "./blockchain-state";
 import { miner } from "./mining/miner";
 import { p2pServer } from "./p2p/p2p-server";
 import { walletService } from "./wallet-service";
-import type { NodeStatus } from "@shared/schema";
+import type { NodeStatus, Transaction, UTXO } from "@shared/schema";
 import { WebSocketServer } from "ws";
+import { decrypt } from "./crypto/keystore";
+import { deriveChildKey, getPublicKey } from "./crypto/keys";
+import { calculateTxId, signTransaction } from "./blockchain/transaction";
+import { validateTransaction } from "./blockchain/transaction";
 
 export async function registerRoutes(app: Express): Promise<Server> {
   const httpServer = createServer(app);
@@ -142,13 +146,157 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post('/api/tx/send', async (req, res) => {
     try {
-      const { from, to, amount, fee } = req.body;
+      const { from, to, amount, fee, password } = req.body;
       
-      // For demo: create a simple transaction
-      // In production, this would build a proper UTXO transaction
-      res.json({ success: true, message: 'Transaction broadcast' });
-    } catch (error) {
-      res.status(500).json({ error: 'Failed to send transaction' });
+      // Validate input
+      if (!from || !to || !amount || !fee) {
+        return res.status(400).json({ error: 'Missing required fields' });
+      }
+      
+      if (amount <= 0 || fee <= 0) {
+        return res.status(400).json({ error: 'Amount and fee must be positive' });
+      }
+      
+      // Find wallet by address
+      const wallets = await walletService.getWallets();
+      const wallet = wallets.find(w => 
+        w.addresses.some(addr => addr.address === from)
+      );
+      
+      if (!wallet) {
+        return res.status(404).json({ error: 'Wallet not found for sender address' });
+      }
+      
+      // Get sender address info
+      const senderAddress = wallet.addresses.find(addr => addr.address === from);
+      if (!senderAddress) {
+        return res.status(404).json({ error: 'Sender address not found in wallet' });
+      }
+      
+      // Decrypt wallet to get seed
+      let seed: Buffer;
+      try {
+        const keystore = JSON.parse(wallet.encryptedSeed);
+        // Try password if provided, otherwise try empty string for dev
+        const walletPassword = password || '';
+        seed = decrypt(keystore, walletPassword);
+      } catch (error: any) {
+        if (error.message.includes('password')) {
+          return res.status(401).json({ error: 'Invalid password. Please provide the wallet password.' });
+        }
+        throw error;
+      }
+      
+      // Derive private key for the address
+      const privateKey = deriveChildKey(seed, senderAddress.index);
+      const publicKey = getPublicKey(privateKey);
+      
+      // Verify public key matches
+      if (publicKey.toString('hex') !== senderAddress.publicKey) {
+        return res.status(400).json({ error: 'Address key mismatch' });
+      }
+      
+      // Get UTXOs for sender address
+      const utxos = await storage.getUTXOsByAddress(from);
+      
+      if (utxos.length === 0) {
+        return res.status(400).json({ error: 'No UTXOs available for sender address' });
+      }
+      
+      // Calculate total needed (amount + fee)
+      const totalNeeded = amount + fee;
+      
+      // Select UTXOs (simple greedy algorithm - select until we have enough)
+      const selectedUTXOs: UTXO[] = [];
+      let selectedAmount = 0;
+      
+      for (const utxo of utxos) {
+        selectedUTXOs.push(utxo);
+        selectedAmount += utxo.amount;
+        if (selectedAmount >= totalNeeded) {
+          break;
+        }
+      }
+      
+      if (selectedAmount < totalNeeded) {
+        return res.status(400).json({ 
+          error: `Insufficient balance. Need ${totalNeeded.toFixed(8)} WBC, have ${selectedAmount.toFixed(8)} WBC` 
+        });
+      }
+      
+      // Calculate change
+      const change = selectedAmount - totalNeeded;
+      
+      // Create transaction inputs from selected UTXOs
+      const txInputs = selectedUTXOs.map(utxo => ({
+        txid: utxo.txid,
+        vout: utxo.vout,
+        scriptSig: '', // Will be filled after signing
+        pubKey: senderAddress.publicKey,
+      }));
+      
+      // Create transaction outputs
+      const txOutputs = [
+        {
+          address: to,
+          amount: amount,
+          scriptPubKey: `OP_DUP OP_HASH160 ${to} OP_EQUALVERIFY OP_CHECKSIG`,
+        }
+      ];
+      
+      // Add change output if needed
+      if (change > 0) {
+        txOutputs.push({
+          address: from, // Change goes back to sender
+          amount: change,
+          scriptPubKey: `OP_DUP OP_HASH160 ${from} OP_EQUALVERIFY OP_CHECKSIG`,
+        });
+      }
+      
+      // Create transaction
+      const tx: Omit<Transaction, 'txid'> = {
+        version: 1,
+        inputs: txInputs,
+        outputs: txOutputs,
+        timestamp: Date.now(),
+        lockTime: 0,
+      };
+      
+      // Calculate transaction ID
+      const txid = calculateTxId(tx);
+      const transaction: Transaction = { ...tx, txid };
+      
+      // Sign transaction
+      const privateKeys = new Map<string, Buffer>();
+      privateKeys.set(senderAddress.publicKey, privateKey);
+      
+      const signedTx = await signTransaction(transaction, privateKeys);
+      
+      // Validate transaction
+      const isValid = await validateTransaction(signedTx);
+      if (!isValid) {
+        return res.status(400).json({ error: 'Transaction validation failed' });
+      }
+      
+      // Check if UTXOs are still unspent (basic double-spend check)
+      for (const utxo of selectedUTXOs) {
+        const existingUtxo = await storage.getUTXO(utxo.txid, utxo.vout);
+        if (!existingUtxo) {
+          return res.status(400).json({ error: 'UTXO already spent' });
+        }
+      }
+      
+      // Add to mempool
+      await blockchainState.addToMempool(signedTx);
+      
+      res.json({ 
+        success: true, 
+        message: 'Transaction broadcast',
+        txid: signedTx.txid 
+      });
+    } catch (error: any) {
+      console.error('Transaction send error:', error);
+      res.status(500).json({ error: error.message || 'Failed to send transaction' });
     }
   });
 

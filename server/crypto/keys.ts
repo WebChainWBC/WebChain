@@ -1,7 +1,26 @@
 import * as secp256k1 from "@noble/secp256k1";
-import { randomBytes } from "crypto";
+import { randomBytes, createHash, createHmac } from "crypto";
 import * as bip39 from "bip39";
 import { sha256, hash160 } from "./hash";
+
+// Configure @noble/secp256k1 to use Node.js crypto for SHA256
+// This must be set before using any secp256k1 functions
+secp256k1.hashes.sha256 = (...m: Uint8Array[]) => {
+  const hash = createHash('sha256');
+  for (const message of m) {
+    hash.update(Buffer.from(message));
+  }
+  return new Uint8Array(hash.digest());
+};
+
+// Also set HMAC-SHA256 for signing (required for RFC6979 deterministic signatures)
+secp256k1.hashes.hmacSha256 = (key: Uint8Array, ...ms: Uint8Array[]) => {
+  const hmac = createHmac('sha256', Buffer.from(key));
+  for (const message of ms) {
+    hmac.update(Buffer.from(message));
+  }
+  return new Uint8Array(hmac.digest());
+};
 
 /**
  * Generate a new random private key

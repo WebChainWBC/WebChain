@@ -18,6 +18,7 @@ export function WalletSend({ wallet }: WalletSendProps) {
   const [recipient, setRecipient] = useState("");
   const [amount, setAmount] = useState("");
   const [feeLevel, setFeeLevel] = useState<"low" | "medium" | "high">("medium");
+  const [password, setPassword] = useState("");
   const { toast } = useToast();
 
   const sendTransaction = useMutation({
@@ -28,6 +29,7 @@ export function WalletSend({ wallet }: WalletSendProps) {
         to: recipient,
         amount: parseFloat(amount),
         fee: fees[feeLevel],
+        password: password || undefined,
       });
     },
     onSuccess: () => {
@@ -38,6 +40,7 @@ export function WalletSend({ wallet }: WalletSendProps) {
       });
       setRecipient("");
       setAmount("");
+      setPassword("");
     },
     onError: (error: any) => {
       toast({
@@ -68,10 +71,13 @@ export function WalletSend({ wallet }: WalletSendProps) {
       return;
     }
 
-    if (amountNum > wallet.balance) {
+    const fees = { low: 0.0001, medium: 0.0005, high: 0.001 };
+    const totalNeeded = amountNum + fees[feeLevel];
+    
+    if (totalNeeded > wallet.balance) {
       toast({
         title: "Insufficient balance",
-        description: "You don't have enough WBC",
+        description: `You need ${totalNeeded.toFixed(8)} WBC (including fee), but only have ${wallet.balance.toFixed(8)} WBC`,
         variant: "destructive",
       });
       return;
@@ -126,6 +132,22 @@ export function WalletSend({ wallet }: WalletSendProps) {
           </div>
           <p className="text-xs text-muted-foreground">
             Available: {wallet.balance.toFixed(8)} WBC
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor="password">Wallet Password</Label>
+          <Input
+            id="password"
+            type="password"
+            placeholder="Enter wallet password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="font-mono"
+            data-testid="input-password"
+          />
+          <p className="text-xs text-muted-foreground">
+            Required to sign the transaction
           </p>
         </div>
 
@@ -188,7 +210,7 @@ export function WalletSend({ wallet }: WalletSendProps) {
 
         <Button
           onClick={handleSend}
-          disabled={sendTransaction.isPending || !recipient || !amount}
+          disabled={sendTransaction.isPending || !recipient || !amount || !password}
           className="w-full"
           size="lg"
           data-testid="button-send-transaction"
